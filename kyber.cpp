@@ -1,271 +1,342 @@
-// Build: g++ -O2 -std=c++17 Kyber.cpp -o Kyber
+// Not secure: std::mt19937 is not a cryptographic RNG. For learning/benchmarking only.
+//
+// Build: g++ -O2 -std=c++17 toy_kyber.cpp -o toy_kyber
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <random>
+#include <string>
 #include <vector>
-#include <x86intrin.h>   // __rdtsc()
+#include <x86intrin.h>   // __rdtsc
 
-const int N = 256, Q = 3329, K = 2, ETA = 2;
+namespace {
 
-typedef std::vector<int> poly;     // N coefficients
-typedef std::vector<poly> vec;     // K polynomials
+// ---- parameters -------------------------------------------------------------
+constexpr int N       = 256;    // polynomial length
+constexpr int Q       = 3329;   // prime modulus
+constexpr int RANK    = 2;      // module rank (polys per vector)
+constexpr int ETA     = 2;      // noise lies in [-ETA, ETA]
+constexpr int ROOT    = 17;     // primitive 256th root of unity mod Q
+constexpr int INV_128 = 3303;   // 128^{-1} mod Q
+constexpr int MSG_LEN = N / 8;  // 32 bytes, one bit per coefficient
+
+using Poly    = std::vector<int>;
+using PolyVec = std::vector<Poly>;
+using Matrix  = std::vector<PolyVec>;
 
 std::mt19937 rng(1);
 
-int modq(long long a)
+// ---- modular helpers --------------------------------------------------------
+inline int wrap(long long x)
 {
-    a %= Q;
-    return a < 0 ? a + Q : a;
+    int r = static_cast<int>(x % Q);
+    return r < 0 ? r + Q : r;
 }
 
-// Reference: a*b in Z_q[X]/(X^256 + 1), O(n^2). Only used to check the NTT.
-poly mul_schoolbook(const poly& a, const poly& b)
+inline int mod_add(int a, int b)
 {
-    std::vector<long long> t(N, 0);
+    int s = a + b;
+    return s >= Q ? s - Q : s;
+}
+
+inline int mod_sub(int a, int b)
+{
+    int d = a - b;
+    return d < 0 ? d + Q : d;
+}
+
+int mod_pow(long long base, int exp)
+{
+    long long acc = 1;
+    base %= Q;
+    while (exp > 0)
+    {
+        if (exp & 1) acc = acc * base % Q;
+        base = base * base % Q;
+        exp >>= 1;
+    }
+    return static_cast<int>(acc);
+}
+
+int reverse_low7(int x)
+{
+    int out = 0;
+    for (int b = 0; b < 7; b++)
+        if (x & (1 << b)) out |= 1 << (6 - b);
+    return out;
+}
+
+// ---- NTT --------------------------------------------------------------------
+struct NttConstants
+{
+    int twiddle[128];       // zeta^{brv(i)}
+    int pair_root[128];     // zeta^{2*brv(i)+1}, used for the degree-2 base multiplication
+
+    NttConstants()
+    {
+        for (int i = 0; i < 128; i++)
+        {
+            int e = reverse_low7(i);
+            twiddle[i]   = mod_pow(ROOT, e);
+            pair_root[i] = mod_pow(ROOT, 2 * e + 1);
+        }
+    }
+};
+
+const NttConstants K_NTT;   // built once at startup
+
+void forward_ntt(Poly& p)
+{
+    int k = 1;
+    for (int len = 128; len >= 2; len >>= 1)
+        for (int start = 0; start < N; start += 2 * len)
+        {
+            const long long w = K_NTT.twiddle[k++];
+            for (int j = start; j < start + len; j++)
+            {
+                int t = static_cast<int>(w * p[j + len] % Q);
+                p[j + len] = mod_sub(p[j], t);
+                p[j]       = mod_add(p[j], t);
+            }
+        }
+}
+
+void inverse_ntt(Poly& p)
+{
+    int k = 127;
+    for (int len = 2; len <= 128; len <<= 1)
+        for (int start = 0; start < N; start += 2 * len)
+        {
+            const long long w = K_NTT.twiddle[k--];
+            for (int j = start; j < start + len; j++)
+            {
+                int a = p[j];
+                int b = p[j + len];
+                p[j]       = mod_add(a, b);
+                p[j + len] = static_cast<int>(w * mod_sub(b, a) % Q);
+            }
+        }
+    for (int& c : p)
+        c = static_cast<int>(static_cast<long long>(c) * INV_128 % Q);
+}
+
+// Product in Z_q[X]/(X^256+1): go to NTT domain, multiply 128 degree-1 pairs, come back.
+Poly poly_mul(const Poly& a, const Poly& b)
+{
+    Poly fa = a, fb = b, out(N);
+    forward_ntt(fa);
+    forward_ntt(fb);
+
+    for (int i = 0; i < 128; i++)
+    {
+        const long long a0 = fa[2 * i], a1 = fa[2 * i + 1];
+        const long long b0 = fb[2 * i], b1 = fb[2 * i + 1];
+        const long long g  = K_NTT.pair_root[i];
+
+        out[2 * i]     = static_cast<int>((a0 * b0 + (a1 * b1 % Q) * g) % Q);
+        out[2 * i + 1] = static_cast<int>((a0 * b1 + a1 * b0) % Q);
+    }
+
+    inverse_ntt(out);
+    return out;
+}
+
+// Slow O(n^2) reference used only to validate poly_mul.
+Poly poly_mul_naive(const Poly& a, const Poly& b)
+{
+    std::vector<long long> tmp(N, 0);
     for (int i = 0; i < N; i++)
         for (int j = 0; j < N; j++)
         {
-            if (i + j < N) 
-            	t[i + j]     += (long long)a[i] * b[j];
-            else           
-            	t[i + j - N] -= (long long)a[i] * b[j];
+            long long prod = static_cast<long long>(a[i]) * b[j];
+            int pos = i + j;
+            if (pos < N) tmp[pos] += prod;
+            else         tmp[pos - N] -= prod;   // X^256 = -1
         }
-    poly r(N);
+
+    Poly out(N);
+    std::transform(tmp.begin(), tmp.end(), out.begin(), [](long long v) { return wrap(v); });
+    return out;
+}
+
+Poly poly_add(const Poly& a, const Poly& b)
+{
+    Poly out(N);
     for (int i = 0; i < N; i++)
-        r[i] = modq(t[i]);
-    return r;
+        out[i] = mod_add(a[i], b[i]);
+    return out;
 }
 
-
-int zetas[128], gammas[128];
-
-int addq(int a, int b) 
-{ 
-	int r = a + b; 
-	return r >= Q ? r - Q : r; 
-}
-int subq(int a, int b) 
-{ 
-	int r = a - b; 
-	return r < 0 ? r + Q : r; 
-}
-
-int power(long long b, int e)
+// sum_i a[i] * b[i]
+Poly inner_product(const PolyVec& a, const PolyVec& b)
 {
-    long long r = 1;
-    for (b %= Q; e; e >>= 1, b = b * b % Q)
-        if (e & 1) r = r * b % Q;
-    return r;
+    Poly acc(N, 0);
+    for (int i = 0; i < RANK; i++)
+        acc = poly_add(acc, poly_mul(a[i], b[i]));
+    return acc;
 }
 
-int brv7(int x)                                 // reverse the 7 low bits
+// ---- sampling ---------------------------------------------------------------
+Poly random_uniform_poly()
 {
-    int r = 0;
-    for (int i = 0; i < 7; i++)
-        r |= ((x >> i) & 1) << (6 - i);
-    return r;
+    Poly p(N);
+    for (int& c : p)
+        c = static_cast<int>(rng() % Q);
+    return p;
 }
 
-void init_ntt()
+// Centered binomial distribution: sum of ETA coin differences.
+Poly random_small_poly()
 {
-    for (int i = 0; i < 128; i++)
+    Poly p(N);
+    for (int& c : p)
     {
-        zetas[i]  = power(17, brv7(i));
-        gammas[i] = power(17, 2 * brv7(i) + 1);
-    }
-}
-
-void ntt(poly& f)                               
-{
-    int k = 1;
-    for (int len = 128; len >= 2; len /= 2)
-        for (int start = 0; start < N; start += 2 * len)
+        int s = 0;
+        for (int t = 0; t < ETA; t++)
         {
-            long long z = zetas[k++];
-            for (int j = start; j < start + len; j++)
-            {
-                int t = z * f[j + len] % Q;
-                f[j + len] = subq(f[j], t);
-                f[j]       = addq(f[j], t);
-            }
+            int heads = rng() & 1;
+            int tails = rng() & 1;
+            s += heads - tails;
         }
-}
-
-void invntt(poly& f)                            
-{
-    int k = 127;
-    for (int len = 2; len <= 128; len *= 2)
-        for (int start = 0; start < N; start += 2 * len)
-        {
-            long long z = zetas[k--];
-            for (int j = start; j < start + len; j++)
-            {
-                int t = f[j];
-                f[j]       = addq(t, f[j + len]);
-                f[j + len] = z * subq(f[j + len], t) % Q;
-            }
-        }
-    for (int& x : f)
-        x = (long long)x * 3303 % Q;            // 3303 = 128^-1 mod q
-}
-
-// a*b via NTT: transform, multiply pairs mod (X^2 - gamma), transform back
-poly mul(const poly& a, const poly& b)
-{
-    poly A = a, B = b, c(N);
-    ntt(A);
-    ntt(B);
-    for (int i = 0; i < 128; i++)
-    {
-        long long a0 = A[2 * i], a1 = A[2 * i + 1];
-        long long b0 = B[2 * i], b1 = B[2 * i + 1];
-        c[2 * i]     = (a0 * b0 + a1 * b1 % Q * gammas[i]) % Q;
-        c[2 * i + 1] = (a0 * b1 + a1 * b0) % Q;
+        c = wrap(s);
     }
-    invntt(c);
-    return c;
+    return p;
 }
 
-poly add(const poly& a, const poly& b)
+// ---- the scheme -------------------------------------------------------------
+struct KeyPair
 {
-    poly r(N);
-    for (int i = 0; i < N; i++)
-        r[i] = modq(a[i] + b[i]);
-    return r;
+    Matrix A;        // public matrix
+    PolyVec t;       // public vector  t = A*s + e
+    PolyVec s;       // secret vector
+};
+
+struct Ciphertext
+{
+    PolyVec u;
+    Poly    v;
+};
+
+KeyPair make_keypair()
+{
+    KeyPair kp;
+    kp.A.assign(RANK, PolyVec(RANK));
+    kp.t.assign(RANK, Poly());
+    kp.s.assign(RANK, Poly());
+
+    for (auto& row : kp.A)
+        for (auto& entry : row)
+            entry = random_uniform_poly();
+
+    for (auto& si : kp.s)
+        si = random_small_poly();
+
+    for (int i = 0; i < RANK; i++)
+        kp.t[i] = poly_add(inner_product(kp.A[i], kp.s), random_small_poly());
+
+    return kp;
 }
 
-// small noise in [-ETA, ETA] (centered binomial)
-poly noise()
+Ciphertext encrypt(const KeyPair& kp, const uint8_t msg[MSG_LEN])
 {
-    poly r(N);
-    for (int i = 0; i < N; i++)
+    PolyVec r(RANK);
+    for (auto& ri : r)
+        ri = random_small_poly();
+
+    Ciphertext ct;
+    ct.u.resize(RANK);
+
+    // u = A^T r + e1
+    for (int col = 0; col < RANK; col++)
     {
-        int x = 0;
-        for (int j = 0; j < ETA; j++)
-            x += (rng() & 1) - (rng() & 1);
-        r[i] = modq(x);
-    }
-    return r;
-}
-
-poly uniform()
-{
-    poly r(N);
-    for (int i = 0; i < N; i++)
-        r[i] = rng() % Q;
-    return r;
-}
-
-// a . b = sum a[i]*b[i]
-poly dot(const vec& a, const vec& b)
-{
-    poly r(N, 0);
-    for (int i = 0; i < K; i++)
-        r = add(r, mul(a[i], b[i]));
-    return r;
-}
-
-// ---------------- Kyber ----------------
-std::vector<vec> A(K, vec(K));     // public matrix
-vec t(K), s(K);                    // public key t, secret key s
-
-void keygen()
-{
-    for (int i = 0; i < K; i++)
-        for (int j = 0; j < K; j++)
-            A[i][j] = uniform();
-    for (int i = 0; i < K; i++)
-        s[i] = noise();
-    for (int i = 0; i < K; i++)                 // t = A s + e
-        t[i] = add(dot(A[i], s), noise());
-}
-
-// msg: 32 bytes = 256 bits -> one bit per coefficient
-void encrypt(const uint8_t msg[32], vec& u, poly& v)
-{
-    vec r(K);
-    for (int i = 0; i < K; i++)
-        r[i] = noise();
-
-    for (int i = 0; i < K; i++)                 // u = A^T r + e1
-    {
-        vec col(K);
-        for (int j = 0; j < K; j++)
-            col[j] = A[j][i];
-        u[i] = add(dot(col, r), noise());
+        PolyVec column(RANK);
+        for (int row = 0; row < RANK; row++)
+            column[row] = kp.A[row][col];
+        ct.u[col] = poly_add(inner_product(column, r), random_small_poly());
     }
 
-    v = add(dot(t, r), noise());                // v = t.r + e2 + m*(q/2)
-    for (int i = 0; i < N; i++)
-        if ((msg[i / 8] >> (i % 8)) & 1)
-            v[i] = modq(v[i] + Q / 2);
-}
-
-void decrypt(const vec& u, const poly& v, uint8_t msg[32])
-{
-    poly su = dot(s, u);
-    for (int i = 0; i < 32; i++)
-        msg[i] = 0;
+    // v = t . r + e2 + encode(msg)
+    ct.v = poly_add(inner_product(kp.t, r), random_small_poly());
     for (int i = 0; i < N; i++)
     {
-        int w = modq(v[i] - su[i]);             // = m*(q/2) + small noise
-        if (w > Q / 4 && w < 3 * Q / 4)         // closer to q/2 than to 0 -> bit 1
-            msg[i / 8] |= 1 << (i % 8);
+        bool bit = (msg[i / 8] >> (i % 8)) & 1;
+        if (bit)
+            ct.v[i] = mod_add(ct.v[i], Q / 2);
+    }
+    return ct;
+}
+
+void decrypt(const KeyPair& kp, const Ciphertext& ct, uint8_t out[MSG_LEN])
+{
+    Poly su = inner_product(kp.s, ct.u);
+    std::fill(out, out + MSG_LEN, 0);
+
+    for (int i = 0; i < N; i++)
+    {
+        int x = mod_sub(ct.v[i], su[i]);   // ~ bit*(Q/2) + small error
+        if (x > Q / 4 && x < 3 * Q / 4)
+            out[i / 8] |= static_cast<uint8_t>(1u << (i % 8));
     }
 }
 
-// ---------------- Benchmark ----------------
-// Runs f() many times, returns the median cycle count
+// ---- benchmarking -----------------------------------------------------------
 template <class F>
-uint64_t cycles(F f, int runs = 101)
+uint64_t median_cycles(F&& f, int reps = 101)
 {
-    std::vector<uint64_t> c(runs);
-    for (int i = 0; i < runs; i++)
+    std::vector<uint64_t> samples;
+    samples.reserve(reps);
+    for (int i = 0; i < reps; i++)
     {
-        uint64_t start = __rdtsc();
+        uint64_t t0 = __rdtsc();
         f();
-        c[i] = __rdtsc() - start;
+        samples.push_back(__rdtsc() - t0);
     }
-    std::sort(c.begin(), c.end());
-    return c[runs / 2];
+    std::nth_element(samples.begin(), samples.begin() + reps / 2, samples.end());
+    return samples[reps / 2];
 }
+
+void print_row(const char* label, uint64_t cycles)
+{
+    std::cout << label << cycles << "\t" << static_cast<double>(cycles) / MSG_LEN << "\n";
+}
+
+}  // namespace
 
 int main()
 {
-    uint8_t msg[32] = "Hello Kyber! 32-byte message :)";
-    uint8_t out[32];
-    vec u(K);
-    poly v;
-
-    init_ntt();
-
-    // check NTT multiplication against schoolbook on random inputs
-    bool same = true;
-    for (int i = 0; i < 100; i++)
+    // 1) sanity-check the NTT multiplication
+    bool ntt_ok = true;
+    for (int trial = 0; trial < 100 && ntt_ok; trial++)
     {
-        poly a = uniform(), b = uniform();
-        if (mul(a, b) != mul_schoolbook(a, b)) same = false;
+        Poly a = random_uniform_poly();
+        Poly b = random_uniform_poly();
+        ntt_ok = (poly_mul(a, b) == poly_mul_naive(a, b));
     }
-    std::cout << "NTT mul == schoolbook mul: " << (same ? "YES" : "NO") << "\n";
+    std::cout << "NTT mul == schoolbook mul: " << (ntt_ok ? "YES" : "NO") << "\n";
 
-    poly a = uniform(), b = uniform();
-   
-    keygen();
-    encrypt(msg, u, v);
-    decrypt(u, v, out);
-    std::cout << "Decrypted: " << out << "\n";
-    std::cout << (std::equal(msg, msg + 32, out) ? "SUCCESS" : "FAILURE") << "\n\n";
+    // 2) round-trip a message
+    uint8_t message[MSG_LEN] = {0};
+    std::memcpy(message, "Hello Kyber! 32-byte message :)", MSG_LEN - 1);
+    uint8_t recovered[MSG_LEN] = {0};
 
-    const int BYTES = 32;  // message size
-    uint64_t ck = cycles([&] { keygen(); });
-    encrypt(msg, u, v);
-    uint64_t ce = cycles([&] { encrypt(msg, u, v); });
-    uint64_t cd = cycles([&] { decrypt(u, v, out); });
+    KeyPair keys = make_keypair();
+    Ciphertext ct = encrypt(keys, message);
+    decrypt(keys, ct, recovered);
 
-    std::cout << "            cycles      cpb (per 32-byte msg)\n";
-    std::cout << "keygen : " << ck << "\t" << (double)ck / BYTES << "\n";
-    std::cout << "encrypt: " << ce << "\t" << (double)ce / BYTES << "\n";
-    std::cout << "decrypt: " << cd << "\t" << (double)cd / BYTES << "\n";
+    std::cout << "Decrypted: " << reinterpret_cast<const char*>(recovered) << "\n";
+    std::cout << (std::equal(message, message + MSG_LEN, recovered) ? "SUCCESS" : "FAILURE") << "\n\n";
+
+    // 3) timings
+    uint64_t keygen_c = median_cycles([&] { keys = make_keypair(); });
+    ct = encrypt(keys, message);
+    uint64_t enc_c = median_cycles([&] { ct = encrypt(keys, message); });
+    uint64_t dec_c = median_cycles([&] { decrypt(keys, ct, recovered); });
+
+    std::cout << "            cycles      cycles/byte (32-byte msg)\n";
+    print_row("keygen : ", keygen_c);
+    print_row("encrypt: ", enc_c);
+    print_row("decrypt: ", dec_c);
+    return 0;
 }
